@@ -1,0 +1,67 @@
+# Intel CCG Finance Agent
+
+Interactive finance analysis over a SKU-level product database: Price-Volume-Mix
+(PVM) bridges between periods and What-If gross margin scenario modeling. All
+calculations are deterministic Pandas operations (`engine.py`) over
+`database.csv` (mock Q1_2026 / Q2_2026 SKU data).
+
+Three ways to use the same calculation engine:
+
+| File | Interface | Use |
+|---|---|---|
+| `app.py` | Streamlit web UI | Interactive dashboard — this is what you deploy for people to click around in |
+| `main.py` | FastAPI HTTP API | REST endpoints (`/periods`, `/skus`, `/sku-data`, `/pvm`, `/what-if`) for programmatic access |
+| `server.py` | MCP server | Exposes the same tools to MCP clients (Claude Code, Claude Desktop, etc.) |
+
+## Run locally
+
+```bash
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Opens at `http://localhost:8501`.
+
+## Deploy (Streamlit Community Cloud — free, from GitHub)
+
+1. Push this repo to GitHub (public or private).
+2. Go to [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
+3. Click **New app**, pick this repo/branch, and set the main file path to `app.py`.
+4. Click **Deploy**.
+
+Streamlit Cloud installs `requirements.txt` and runs `app.py` for you — no
+server to manage. The resulting URL is shareable; anyone with the link can
+use the app concurrently (each visitor gets their own session state, and the
+underlying data/calculations are read-only and safe to share).
+
+To update: push to the branch Streamlit Cloud is tracking — it redeploys
+automatically.
+
+### Swapping in real data
+
+Replace `database.csv` (same columns: `Period, Segment, SKU, Units, ASP,
+COGS_Per_Unit`) and push. No code changes needed as long as the column
+contract holds — see the docstring at the top of `engine.py`.
+
+## Project layout
+
+- `engine.py` — pure Pandas calculation engine (data loading, PVM bridge, What-If scenarios). No I/O beyond reading `database.csv`; every function is a pure function of its inputs.
+- `app.py` — Streamlit UI (three tabs: SKU Data, PVM Bridge, What-If Scenario).
+- `main.py` — optional FastAPI wrapper, run with `uvicorn main:app --reload`.
+- `server.py` — optional MCP server, run with `python server.py`.
+- `database.csv` — the SKU database.
+
+## PVM bridge math
+
+Two reconciling decompositions, both exact (no residual/plug):
+
+- **Revenue bridge**: `Price_Effect + Volume_Effect + Mix_Effect` sums exactly
+  to the revenue change. Volume/Mix are valued at the prior period's price.
+- **Gross margin bridge**: `Price_Effect + Volume_Effect_GM + Mix_Effect_GM +
+  Cost_Effect` sums exactly to the gross-margin change. Volume/Mix are valued
+  at the prior period's *unit margin* (price − cost) rather than price, since
+  volume and mix changes flow through to margin dollars at the margin rate.
+
+See `_pvm_bridge()` in `engine.py` for the full derivation.
