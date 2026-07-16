@@ -14,6 +14,10 @@ Deploy: push this repo to GitHub and connect it at share.streamlit.io
 
 from __future__ import annotations
 
+import json
+import os
+
+import anthropic
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -134,6 +138,130 @@ def revenue_bar_chart(data: pd.DataFrame, category_col: str, value_col: str, tit
 
 
 # ---------------------------------------------------------------------------
+# Chat — Claude answers questions about the data/logic/scenarios by calling
+# the same engine.py functions exposed elsewhere as HTTP/MCP tools.
+# ---------------------------------------------------------------------------
+
+CHAT_MODEL = "claude-opus-4-8"
+
+CHAT_SYSTEM_PROMPT = (
+    "You are a financial analyst assistant for Intel CCG (Client Computing Group). "
+    "You have tools to query SKU-level product data, run Price-Volume-Mix (PVM) "
+    "bridges between periods, and run What-If gross margin scenarios — all backed "
+    "by deterministic Pandas calculations over the current database.\n\n"
+    "Always call a tool to get real numbers before answering a data or scenario "
+    'question — never guess or make up figures. For "what changed between X and Y" '
+    'questions, use run_pvm_analysis. For "what if" questions, use '
+    "run_whatif_scenario. Cite the specific numbers the tools return. Keep answers "
+    "concise and grounded in the tool output."
+)
+
+CHAT_TOOLS = [
+    {
+        "name": "list_periods",
+        "description": "List every reporting period available in the SKU database (e.g. Q1_2026, Q2_2026).",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "list_skus",
+        "description": "List every SKU present in the SKU database.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "get_sku_data",
+        "description": "Fetch raw + derived (Revenue, COGS, Gross_Margin) SKU-level records, optionally filtered.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "period": {"type": "string", "description": 'e.g. "Q1_2026". Omit for all periods.'},
+                "segment": {"type": "string", "description": 'e.g. "Notebook" or "Desktop".'},
+                "sku": {"type": "string", "description": 'e.g. "Core Ultra 7".'},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_pvm_analysis",
+        "description": (
+            "Run a Price-Volume-Mix bridge between two periods. Decomposes the revenue "
+            "change into Price/Volume/Mix effects (reconciling exactly to the revenue "
+            "change) and the gross-margin change into Price/Volume_GM/Mix_GM/Cost "
+            "effects (reconciling exactly to the gross-margin change)."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "period_from": {"type": "string", "description": 'Baseline period, e.g. "Q1_2026".'},
+                "period_to": {"type": "string", "description": 'Comparison period, e.g. "Q2_2026".'},
+                "group_by": {"type": "string", "enum": ["SKU", "Segment"], "description": "Bridge granularity."},
+            },
+            "required": ["period_from", "period_to"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "run_whatif_scenario",
+        "description": (
+            "Run a What-If gross margin scenario by shocking price, volume, and/or unit "
+            "cost for a baseline period, optionally scoped to a segment or SKU."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "period": {"type": "string", "description": 'Baseline period to shock, e.g. "Q2_2026".'},
+                "price_change_pct": {"type": "number", "description": "% change to ASP, e.g. 5.0 for +5%."},
+                "volume_change_pct": {"type": "number", "description": "% change to Units, e.g. 10.0 for +10%."},
+                "cogs_change_pct": {"type": "number", "description": "% change to COGS per unit, e.g. -2.0 for -2%."},
+                "segment": {"type": "string", "description": 'Optional scope, e.g. "Notebook".'},
+                "sku": {"type": "string", "description": 'Optional scope, e.g. "Core Ultra 7".'},
+            },
+            "required": ["period"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def execute_chat_tool(name: str, tool_input: dict, data: pd.DataFrame) -> str:
+    try:
+        if name == "list_periods":
+            result = engine.list_periods(data)
+        elif name == "list_skus":
+            result = engine.list_skus(data)
+        elif name == "get_sku_data":
+            result = engine.get_sku_data(
+                period=tool_input.get("period"), segment=tool_input.get("segment"),
+                sku=tool_input.get("sku"), df=data,
+            ).to_dict(orient="records")
+        elif name == "run_pvm_analysis":
+            result = engine.calculate_pvm(
+                tool_input["period_from"], tool_input["period_to"],
+                group_by=tool_input.get("group_by", "SKU"), df=data,
+            ).to_dict(orient="records")
+        elif name == "run_whatif_scenario":
+            result = engine.what_if_scenario(
+                tool_input["period"],
+                price_change_pct=tool_input.get("price_change_pct", 0.0),
+                volume_change_pct=tool_input.get("volume_change_pct", 0.0),
+                cogs_change_pct=tool_input.get("cogs_change_pct", 0.0),
+                segment=tool_input.get("segment"), sku=tool_input.get("sku"), df=data,
+            ).to_dict(orient="records")
+        else:
+            return json.dumps({"error": f"Unknown tool {name}"})
+        return json.dumps(result, default=str)
+    except (KeyError, ValueError) as exc:
+        return json.dumps({"error": str(exc)})
+
+
+def get_anthropic_api_key() -> str | None:
+    try:
+        key = st.secrets.get("ANTHROPIC_API_KEY")
+    except Exception:
+        key = None
+    return key or os.environ.get("ANTHROPIC_API_KEY")
+
+
+# ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
 
@@ -148,7 +276,7 @@ st.caption(
     "margin scenarios — deterministic Pandas calculations over database.csv."
 )
 
-tab_data, tab_pvm, tab_whatif = st.tabs(["SKU Data", "PVM Bridge", "What-If Scenario"])
+tab_data, tab_pvm, tab_whatif, tab_chat = st.tabs(["SKU Data", "PVM Bridge", "What-If Scenario", "Ask"])
 
 # --- SKU Data --------------------------------------------------------------
 with tab_data:
@@ -287,3 +415,90 @@ with tab_whatif:
             "Download CSV", scenario.to_csv(index=False),
             file_name=f"whatif_{wi_period}.csv", mime="text/csv",
         )
+
+# --- Ask (chat) ---------------------------------------------------------------
+with tab_chat:
+    st.subheader("Ask")
+    st.caption(
+        "Ask about the data, the PVM/What-If math, or run scenarios in plain "
+        "English — Claude calls the same engine functions used by the tabs above."
+    )
+
+    api_key = get_anthropic_api_key()
+
+    if not api_key:
+        st.info(
+            "Chat is disabled — no `ANTHROPIC_API_KEY` found. Locally, set it as an "
+            "environment variable before running Streamlit. On Streamlit Community "
+            "Cloud, add it under **App settings → Secrets** as "
+            '`ANTHROPIC_API_KEY = "sk-ant-..."`.'
+        )
+    else:
+        if "chat_messages" not in st.session_state:
+            st.session_state.chat_messages = []
+
+        for msg in st.session_state.chat_messages:
+            content = msg["content"]
+            if isinstance(content, str):
+                if content.strip():
+                    with st.chat_message(msg["role"]):
+                        st.markdown(content)
+                continue
+            text_parts = [b["text"] for b in content if b.get("type") == "text"]
+            tool_calls = [b for b in content if b.get("type") == "tool_use"]
+            if text_parts or tool_calls:
+                with st.chat_message(msg["role"]):
+                    for call in tool_calls:
+                        with st.expander(f"🔧 {call['name']}({call['input']})"):
+                            st.write("Tool call")
+                    for text in text_parts:
+                        st.markdown(text)
+
+        if prompt := st.chat_input("e.g. Why did gross margin change from Q1 to Q2?"):
+            st.session_state.chat_messages.append({"role": "user", "content": prompt})
+            with st.chat_message("user"):
+                st.markdown(prompt)
+
+            client = anthropic.Anthropic(api_key=api_key)
+            with st.chat_message("assistant"):
+                with st.spinner("Thinking..."):
+                    response = None
+                    try:
+                        for _ in range(6):
+                            response = client.messages.create(
+                                model=CHAT_MODEL,
+                                max_tokens=4096,
+                                system=CHAT_SYSTEM_PROMPT,
+                                tools=CHAT_TOOLS,
+                                messages=st.session_state.chat_messages,
+                            )
+                            st.session_state.chat_messages.append(
+                                {"role": "assistant", "content": [b.model_dump() for b in response.content]}
+                            )
+                            if response.stop_reason != "tool_use":
+                                break
+                            tool_results = []
+                            for block in response.content:
+                                if block.type == "tool_use":
+                                    with st.expander(f"🔧 {block.name}({block.input})"):
+                                        st.write("Calling tool...")
+                                    result = execute_chat_tool(block.name, block.input, df)
+                                    tool_results.append({
+                                        "type": "tool_result",
+                                        "tool_use_id": block.id,
+                                        "content": result,
+                                    })
+                            st.session_state.chat_messages.append({"role": "user", "content": tool_results})
+                        if response is not None:
+                            final_text = "\n".join(b.text for b in response.content if b.type == "text")
+                            st.markdown(final_text or "_(no text response)_")
+                    except anthropic.AuthenticationError:
+                        st.error("Invalid ANTHROPIC_API_KEY.")
+                    except anthropic.RateLimitError:
+                        st.error("Rate limited by the Claude API — try again shortly.")
+                    except anthropic.APIStatusError as exc:
+                        st.error(f"Claude API error: {exc.message}")
+
+        if st.session_state.chat_messages and st.button("Clear chat"):
+            st.session_state.chat_messages = []
+            st.rerun()
